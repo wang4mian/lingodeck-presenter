@@ -9,6 +9,7 @@ Usage:
     python3 generate.py \
         --slides  /path/to/slides_content.html \
         --preset  dark|light|corporate \
+        --template classic|minimal|bold \
         --title   "My Presentation Title" \
         --output  /path/to/output.html
 
@@ -16,16 +17,20 @@ The `--slides` file should contain ONLY the <section class="slide ..."> blocks,
 one after another, with no surrounding HTML.
 """
 
+from __future__ import annotations
+
 import argparse
-import json
+import html
 import re
 import sys
 from pathlib import Path
 
 # ── Paths ────────────────────────────────────────────────────────────────────
-SKILL_DIR   = Path(__file__).resolve().parent.parent
-TEMPLATE    = SKILL_DIR / "assets" / "templates" / "base.html"
-PRESETS_DOC = SKILL_DIR / "references" / "STYLE_PRESETS.md"
+SKILL_DIR = Path(__file__).resolve().parent.parent
+TEMPLATE_ROOT = SKILL_DIR / "assets" / "templates"
+DEFAULT_TEMPLATE = "classic"
+TITLE_TAG_RE = re.compile(r"<title>.*?</title>", flags=re.IGNORECASE | re.DOTALL)
+SLIDE_MARKER_RE = re.compile(r"<!-- ===== SLIDES (START|END) ===== -->")
 
 # ── Style Presets (mirrored from STYLE_PRESETS.md) ───────────────────────────
 PRESETS = {
@@ -65,9 +70,51 @@ PRESETS = {
 }
 
 
-def apply_preset(html: str, preset_name: str) -> str:
+def available_templates() -> list[str]:
+    names: set[str] = set()
+    if not TEMPLATE_ROOT.exists():
+        return []
+
+    for child in TEMPLATE_ROOT.iterdir():
+        if child.is_dir() and (child / "base.html").exists():
+            names.add(child.name)
+        elif child.is_file() and child.suffix == ".html":
+            names.add(child.stem)
+
+    # Legacy single-template layout: assets/templates/base.html
+    if (TEMPLATE_ROOT / "base.html").exists():
+        names.add("classic")
+        names.add("base")
+
+    return sorted(names)
+
+
+def resolve_template_path(template_name: str) -> Path | None:
+    name = (template_name or DEFAULT_TEMPLATE).strip().lower()
+    if name == "default":
+        name = DEFAULT_TEMPLATE
+
+    dir_candidate = TEMPLATE_ROOT / name / "base.html"
+    if dir_candidate.exists():
+        return dir_candidate
+
+    file_candidate = TEMPLATE_ROOT / f"{name}.html"
+    if file_candidate.exists():
+        return file_candidate
+
+    # Backward-compatible fallback.
+    if name in {"classic", "base"}:
+        legacy = TEMPLATE_ROOT / "base.html"
+        if legacy.exists():
+            return legacy
+
+    return None
+
+
+def apply_preset(template_html: str, preset_name: str) -> str:
     """Inject CSS variable overrides into the <style> block of the template."""
-    preset = PRESETS.get(preset_name.lower(), PRESETS["dark"])
+    selected_preset = preset_name.lower()
+    preset = PRESETS.get(selected_preset, PRESETS["dark"])
 
     # Build a :root override block
     override_lines = ["    :root {"]
@@ -77,49 +124,71 @@ def apply_preset(html: str, preset_name: str) -> str:
     override_block = "\n".join(override_lines)
 
     # Insert right before the closing </style> tag of the first <style> block
-    html = html.replace(
+    output = template_html.replace(
         "/* ===== END PRESET OVERRIDE ===== */",
         f"{override_block}\n    /* ===== END PRESET OVERRIDE ===== */"
     )
 
     # Also update body background and cover gradient in JS section
-    body_bg   = preset["--body-bg"]
-    cover_bg  = preset["--cover-bg"]
-    html = html.replace(
+    body_bg = preset["--body-bg"]
+    cover_bg = preset["--cover-bg"]
+    output = output.replace(
         "/* PRESET_BODY_BG */",
         f"document.body.style.background = '{body_bg}';"
     )
-    html = html.replace(
+    output = output.replace(
         "/* PRESET_COVER_BG */",
         f"el.style.background = '{cover_bg}';"
     )
 
-    return html
+    # Ensure first render also reflects the selected preset, not just CSS vars.
+    output = output.replace("background: #111520;", f"background: {body_bg};", 1)
+    output = output.replace(
+        "background: linear-gradient(135deg, #1a2035 0%, #212737 60%, #2a1f3d 100%);",
+        f"background: {cover_bg};",
+        1,
+    )
+    output = output.replace(
+        "let isDark = true;",
+        f"let isDark = {'true' if selected_preset == 'dark' else 'false'};",
+        1,
+    )
+
+    return output
 
 
-def inject_slides(html: str, slides_html: str, title: str) -> str:
+def inject_slides(template_html: str, slides_html: str, title: str) -> str:
     """Replace the example slides in the template with user-provided slides."""
-    # Replace the <title> tag
-    html = re.sub(r"<title>.*?</title>", f"<title>{title}</title>", html)
+    safe_title = html.escape(title, quote=True)
+    if TITLE_TAG_RE.search(template_html):
+        rendered = TITLE_TAG_RE.sub(f"<title>{safe_title}</title>", template_html, count=1)
+    else:
+        rendered = template_html.replace("</head>", f"  <title>{safe_title}</title>\n</head>", 1)
 
     # Find the marker comments in the template and replace the content between them
     start_marker = "<!-- ===== SLIDES START ===== -->"
-    end_marker   = "<!-- ===== SLIDES END ===== -->"
+    end_marker = "<!-- ===== SLIDES END ===== -->"
+    start_idx = rendered.find(start_marker)
+    end_idx = rendered.find(end_marker)
 
-    if start_marker not in html or end_marker not in html:
-        # Fallback: replace everything between <body ...> and </body>
-        # that is not the toolbar or script
-        print("[WARN] Slide markers not found in template. Using fallback injection.", file=sys.stderr)
-        html = re.sub(
-            r"(<!-- TOOLBAR -->.*?<!-- /TOOLBAR -->)(.*?)(<!-- SCRIPTS -->)",
-            rf"\1\n{slides_html}\n\3",
-            html,
-            flags=re.DOTALL
+    if start_idx == -1 or end_idx == -1 or end_idx <= start_idx:
+        # Fallback: inject slides between toolbar and script (or before </body>).
+        print(
+            "[WARN] Slide markers not found in template. Using fallback injection.",
+            file=sys.stderr,
         )
-        return html
+        between_toolbar_and_script = re.compile(
+            r"(<div id=\"toolbar\".*?</div>)(.*?)(<script>)",
+            flags=re.DOTALL,
+        )
+        match = between_toolbar_and_script.search(rendered)
+        if match:
+            return between_toolbar_and_script.sub(rf"\1\n\n{slides_html}\n\n\3", rendered, count=1)
 
-    before = html[:html.index(start_marker) + len(start_marker)]
-    after  = html[html.index(end_marker):]
+        return rendered.replace("</body>", f"\n{slides_html}\n</body>", 1)
+
+    before = rendered[:start_idx + len(start_marker)]
+    after = rendered[end_idx:]
     return f"{before}\n\n{slides_html}\n\n{after}"
 
 
@@ -127,15 +196,23 @@ def main():
     parser = argparse.ArgumentParser(description="LingoDeck HTML Generator")
     parser.add_argument("--slides",  required=True, help="Path to the slides HTML file")
     parser.add_argument("--preset",  default="dark", choices=["dark", "light", "corporate"])
+    parser.add_argument(
+        "--template",
+        default=DEFAULT_TEMPLATE,
+        help="Template name (e.g. classic, minimal, bold)",
+    )
     parser.add_argument("--title",   default="LingoDeck Presentation")
     parser.add_argument("--output",  required=True, help="Path for the output HTML file")
     args = parser.parse_args()
 
     # Read base template
-    if not TEMPLATE.exists():
-        print(f"[ERROR] Base template not found: {TEMPLATE}", file=sys.stderr)
+    template_path = resolve_template_path(args.template)
+    if template_path is None:
+        templates = ", ".join(available_templates()) or "(none found)"
+        print(f"[ERROR] Unknown template: {args.template}", file=sys.stderr)
+        print(f"        Available templates: {templates}", file=sys.stderr)
         sys.exit(1)
-    template_html = TEMPLATE.read_text(encoding="utf-8")
+    template_html = template_path.read_text(encoding="utf-8")
 
     # Read slides content
     slides_path = Path(args.slides)
@@ -144,8 +221,7 @@ def main():
         sys.exit(1)
     slides_html = slides_path.read_text(encoding="utf-8")
     # Strip any slide markers that might be present in the content file
-    import re as _re
-    slides_html = _re.sub(r'<!-- ===== SLIDES (START|END) ===== -->', '', slides_html).strip()
+    slides_html = SLIDE_MARKER_RE.sub("", slides_html).strip()
 
     # Process
     output_html = apply_preset(template_html, args.preset)
@@ -158,6 +234,7 @@ def main():
 
     print(f"[OK] Generated: {output_path}")
     print(f"     Preset:    {args.preset}")
+    print(f"     Template:  {args.template}")
     print(f"     Title:     {args.title}")
 
 

@@ -6,3 +6,5 @@ __pycache__/
 *.swo
 /output/
 /tmp/
+.ruff_cache/
+*.egg-info/

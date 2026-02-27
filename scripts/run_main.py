@@ -11,6 +11,7 @@ Usage:
     python3 run_main.py \
         --slides  /path/to/slides_content.html \
         --preset  dark|light|corporate \
+        --template classic|minimal|bold \
         --title   "My Presentation Title" \
         --output  /path/to/output.html
 
@@ -52,6 +53,11 @@ def main():
     parser = argparse.ArgumentParser(description="LingoDeck Main Runner")
     parser.add_argument("--slides",  required=True, help="Path to the slides HTML file")
     parser.add_argument("--preset",  default="dark", choices=["dark", "light", "corporate"])
+    parser.add_argument(
+        "--template",
+        default="classic",
+        help="Template name (classic|minimal|bold)",
+    )
     parser.add_argument("--title",   default="LingoDeck Presentation")
     parser.add_argument("--output",  required=True, help="Path for the output HTML file")
     parser.add_argument("--no-validate", action="store_true", help="Skip validation step")
@@ -68,6 +74,7 @@ def main():
             sys.executable, str(GENERATE),
             "--slides",  args.slides,
             "--preset",  args.preset,
+            "--template", args.template,
             "--title",   args.title,
             "--output",  args.output,
         ]
@@ -96,6 +103,7 @@ def main():
     print("╚══════════════════════════════════════════╝")
     print(f"\n  Output:  {args.output}")
     print(f"  Preset:  {args.preset}")
+    print(f"  Template: {args.template}")
     print(f"  Title:   {args.title}")
     print("\n  Open the file in a browser, then click 'Export PDF' to save as PDF.")
     print("  Shortcut: Cmd+P (Mac) / Ctrl+P (Windows)\n")

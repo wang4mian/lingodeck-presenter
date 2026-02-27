@@ -1,0 +1,2 @@
+"""LingoDeck CLI package."""
+
